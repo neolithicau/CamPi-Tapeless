@@ -15,15 +15,74 @@ import textwrap
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import spidev
 from PIL import Image, ImageDraw, ImageFont
 from luma.core.interface.serial import spi
 from luma.lcd.device import ili9341
 
-APP_VERSION = "1.01"
-# CamPi v1.01
-# Patch notes (v1.01, 2026-10-15):
+APP_VERSION = "1.02"
+# CamPi v1.02
+# Change log (v1.02, 2026-12-04):
+#
+# Recording and reliability:
+# - Added a lightweight DV/HDV watchdog to detect stalled capture output from accidental camera mode changes.
+# - Added flashing SIGNAL LOST warning and repeating audible error alerts.
+# - Freeze recording timer at the last detected capture activity on signal loss.
+# - Improved handling of unexpected capture process termination.
+# - Bound background metadata analysis and isolate results by recording session.
+# - Added direct AAUX metadata analysis for native DV audio identification.
+# - Fixed incorrect reporting of 32 kHz 12-bit DV audio as 16-bit audio.
+# - Dynamically refresh DV audio information when the incoming format changes.
+# - Corrected DV audio bit-depth reporting in recorded file details.
+# - Reuse existing stream samples without additional FireWire polling.
+#
+# Physical controls:
+# - Added optional three-way GPIO jog switch navigation (default OFF).
+# - Default BCM assignments: GPIO 5 (Up), 6 (Down), 13 (Select) and GND.
+# - GPIO assignments configurable through environment variables.
+# - Support directional navigation, selection and hold-to-return functionality.
+# - Prioritise bottom-row button selection on the HOME screen.
+# - Allow simultaneous touchscreen and jog switch operation.
+# - Added 40 ms switch debouncing and integrated wiring information.
+# - Added dedicated jog settings under Interface.
+# - Physical jog navigation remains experimental and requires further testing.
+#
+# Buzzer and audible feedback:
+# - Added optional menu navigation tones (default OFF).
+# - Added independent error tone enable/disable setting (default ON).
+# - Cycle tone length directly between Short, Long and Off.
+# - Added selectable PWM frequencies of 1000, 2000, 3000 and 4000 Hz.
+# - Preserve recording and transport feedback priority over menu tones.
+# - Added consistent error tones for HDMI playback failures.
+# - Repeat signal loss alerts until acknowledged by the user.
+# - Added integrated buzzer wiring information.
+#
+# Tape Deck:
+# - Added dedicated Tape Deck settings accessible from the header.
+# - Added optional Enhanced error handling (default OFF, experimental).
+# - Added Suppress tape deck errors setting (default OFF).
+# - Retain technical error logging when playback notifications are suppressed.
+# - Improved detection of unconfirmed transport commands and missing tape data.
+# - Transport fault detection remains best-effort and camera dependent.
+# - Replaced selected technical FireWire errors with clearer user messages.
+# - Extended the display duration of selected error messages.
+#
+# Interface and navigation:
+# - Added independent Ethernet and Wi-Fi header visibility settings (default ON).
+# - Persist header icon visibility preferences across restarts.
+# - Open Connection Status directly from the Ethernet header shortcut.
+# - Added a power symbol to the existing CamPi HOME header shortcut.
+# - Refined jog, Wi-Fi, Ethernet, connection status and theme menu icons.
+# - Display internal capture directory and USB mount path in Storage Status.
+#
+# Error logging:
+# - Removed truncation of newly logged error messages.
+# - Preserve original technical diagnostics alongside simplified notifications.
+# - Added tap-to-pause and tap-to-resume horizontal error log scrolling.
+#
+# Previous update (v1.01, 2026-10-15):
 # - Prevent HOME interface stalls: network, storage and analog checks run
 #   in background workers with status cached for display.
 # - Probe analog modes, controls and audio on USB connection or manual refresh,
@@ -31,18 +90,24 @@ APP_VERSION = "1.01"
 # - Limit storage status refresh to 30s idle / 60s recording. Perform fresh
 #   destination checks when REC is pressed or storage info is explicitly opened.
 # - Retain existing DV/HDV FireWire probe shutdown and capture protections.
-
-# Raspberry Pi 5 capture appliance for live DV/HDV, FireWire tape transport,
-# and generic USB analog capture. Masters are recorded natively/losslessly.
-# UI themes: Basic, Genuine Sorny, Genuine Panafonics and Genuine JayVC,
-# with touch-first navigation, persistent settings and error logging.
-# DV handling includes PAL/NTSC, progressive/interlaced content detection,
-# source audio probing, Tape Deck AV/C control and cadence-aware HDMI playback.
-# Storage supports internal SD plus dynamically discovered USB media, with
-# per-device free-space reporting and Samba-friendly capture locations.
-# Network tools use NetworkManager when available and report per-interface IPs.
-# SonyCam Original is reserved for transport/status readouts; ordinary menu
-# text uses Debian sans fonts, including DejaVu Sans Condensed for Genuine Sorny.
+#
+#
+# CamPi is a Raspberry Pi 5 tapeless recorder and tape digitisation tool.
+#
+# Features:
+# - Native DV/HDV recording over FireWire without re-encoding.
+# - DV/HDV tape digitisation with AV/C transport controls.
+# - USB analog video capture with adjustable video and picture settings.
+# - Automatic video and audio format detection and live stream reporting.
+# - Recording interruption detection with visual and audible alerts.
+# - HDMI playback with source-matched refresh rates and deinterlacing.
+# - Recording browser, file information and deletion controls.
+# - Internal SD and USB storage with configurable priority and fallback.
+# - Touchscreen and optional GPIO jog switch navigation.
+# - Four interface themes: Basic, Genuine Sorny, Genuine Panafonics and Genuine JayVC.
+# - Configurable audible feedback and error handling.
+# - Persistent settings and error logging.
+# - Ethernet and Wi-Fi management with Samba-compatible recording directories.
 
 try:
     from gpiozero import Button, PWMOutputDevice
@@ -111,6 +176,22 @@ TOUCH_LOOP_INTERVAL_SECONDS = 0.03
 BUZZER_GPIO = config_int("CAMPI_BUZZER_GPIO", BUZZER_GPIO_DEFAULT, 0, 53)
 BUZZER_ACTIVE_HIGH = False
 BUZZER_FREQUENCY_HZ = 2000
+BUZZER_FREQUENCIES = (1000, 2000, 3000, 4000)
+JOG_UP_GPIO = config_int("CAMPI_JOG_UP_GPIO", 5, 0, 27)
+JOG_DOWN_GPIO = config_int("CAMPI_JOG_DOWN_GPIO", 6, 0, 27)
+JOG_SELECT_GPIO = config_int("CAMPI_JOG_SELECT_GPIO", 13, 0, 27)
+JOG_DEBOUNCE_SECONDS = 0.04
+JOG_BACK_SECONDS = 0.7
+DV_WATCHDOG_INTERVAL = 2.0
+DV_WATCHDOG_TIMEOUT = 6.0
+DV_CAPTURE_METADATA_INTERVAL = 5.0
+DV_CAPTURE_METADATA_ATTEMPTS = 3
+SIGNAL_ALARM_INTERVAL = 1.0
+BCM_HEADER_PINS = {0: 27, 1: 28, 2: 3, 3: 5, 4: 7, 5: 29, 6: 31,
+                   7: 26, 8: 24, 9: 21, 10: 19, 11: 23, 12: 32,
+                   13: 33, 14: 8, 15: 10, 16: 36, 17: 11, 18: 12,
+                   19: 35, 20: 38, 21: 40, 22: 15, 23: 16, 24: 18,
+                   25: 22, 26: 37, 27: 13}
 BUZZER_DUTY = 0.50
 
 BUZZER_SHORT_ACTION_SECONDS = 0.070
@@ -148,6 +229,12 @@ DEFAULT_SETTINGS = {
     "capture_mode": "dv",
     "storage_policy": "auto",
     "buzzer_mode": "short",
+    "buzzer_menu": False,
+    "buzzer_errors": True,
+    "buzzer_frequency": BUZZER_FREQUENCY_HZ,
+    "jog_enabled": False,
+    "show_lan_icon": True,
+    "show_wifi_icon": True,
     # UI theme. "default" is the Basic CamPi list interface;
     "ui_theme": "sorny",
     # Four UI sizes: XS, SMALL, MEDIUM, LARGE.
@@ -477,6 +564,12 @@ def load_settings():
 
         if str(loaded.get("buzzer_mode", "")).lower() in ("short", "long", "off"):
             settings["buzzer_mode"] = str(loaded["buzzer_mode"]).lower()
+
+        for key in ("buzzer_menu", "buzzer_errors", "jog_enabled", "show_lan_icon", "show_wifi_icon"):
+            if isinstance(loaded.get(key), bool):
+                settings[key] = loaded[key]
+        if loaded.get("buzzer_frequency") in BUZZER_FREQUENCIES:
+            settings["buzzer_frequency"] = loaded["buzzer_frequency"]
 
         if str(loaded.get("ui_theme", "")).lower() in ("default", "sorny", "panafonics", "jayvc"):
             settings["ui_theme"] = str(loaded["ui_theme"]).lower()
@@ -1191,76 +1284,110 @@ def translate_touch(raw_point, calibration):
 # ============================================================
 
 class FeedbackBuzzer:
-    """On-demand 2 kHz PWM feedback for the passive buzzer on GPIO16.
-
-    The module is low-level-triggered, so gpiozero is configured active-low.
-    Nothing runs continuously: PWM is enabled only for the short chirp itself,
-    and normal menu navigation remains silent by design.
-    """
+    """Bounded, cancellable PWM feedback; no idle worker or queued tones."""
 
     def __init__(self, gpio=BUZZER_GPIO):
         self.device = None
         self.lock = threading.Lock()
+        self.worker = None
+        self.cancel = None
+        self.alarm = False
+        self.error_active = False
+        self.menu_active = False
+        self.pending = None
         if GPIOZERO_AVAILABLE and PWMOutputDevice is not None:
             try:
                 self.device = PWMOutputDevice(
-                    gpio,
-                    active_high=BUZZER_ACTIVE_HIGH,
-                    initial_value=0,
+                    gpio, active_high=BUZZER_ACTIVE_HIGH, initial_value=0,
                     frequency=BUZZER_FREQUENCY_HZ,
                 )
             except Exception as exc:
                 print("Buzzer unavailable:", exc)
 
-    def _play(self, pulses, gap=0.0, frequency=BUZZER_FREQUENCY_HZ):
-        if self.device is None:
-            return
+    def _play(self, pulses, gap=0.0, frequency=BUZZER_FREQUENCY_HZ, alarm=False, error=False, menu=False):
+        request = (pulses, gap, frequency, alarm, error, menu)
+        with self.lock:
+            if self.device is None:
+                return
+            if self.worker is not None:
+                if error and not self.error_active:
+                    self.pending = request
+                    self.cancel.set()
+                elif not menu and not error:
+                    # Keep one transport confirmation; menu chirps never displace it.
+                    if self.pending is None or not self.pending[4]:
+                        self.pending = request
+                    if self.menu_active:
+                        self.cancel.set()
+                return
+            device = self.device
+            self.cancel = threading.Event()
+            self.alarm = alarm
+            self.error_active = error
+            self.menu_active = menu
 
-        def worker():
-            with self.lock:
-                try:
-                    self.device.frequency = float(frequency)
-                    for index, duration in enumerate(pulses):
-                        self.device.value = BUZZER_DUTY
-                        time.sleep(max(0.0, float(duration)))
-                        self.device.value = 0
-                        if gap > 0 and index < len(pulses) - 1:
-                            time.sleep(gap)
-                except Exception:
+            def worker(current):
+                while True:
+                    pulses, gap, frequency, alarm, error, menu = current
+                    cancel = self.cancel
                     try:
-                        self.device.value = 0
+                        device.frequency = float(frequency)
+                        for index, duration in enumerate(pulses):
+                            if cancel.is_set():
+                                break
+                            device.value = BUZZER_DUTY
+                            cancelled = cancel.wait(duration)
+                            device.value = 0
+                            if cancelled or (index < len(pulses) - 1 and cancel.wait(gap)):
+                                break
                     except Exception:
                         pass
+                    finally:
+                        try:
+                            device.value = 0
+                        except Exception:
+                            pass
+                    with self.lock:
+                        current, self.pending = self.pending, None
+                        if current is None:
+                            self.worker = None
+                            self.cancel = None
+                            self.alarm = False
+                            self.error_active = False
+                            self.menu_active = False
+                            return
+                        self.cancel = threading.Event()
+                        self.alarm = current[3]
+                        self.error_active = current[4]
+                        self.menu_active = current[5]
 
-        threading.Thread(target=worker, daemon=True).start()
+            self.worker = threading.Thread(target=worker, args=(request,), daemon=True)
+            self.worker.start()
 
-    def action(self, mode="short"):
-        mode = str(mode or "short").lower()
+    def silence(self, alarm_only=False):
+        with self.lock:
+            if self.pending is not None and (not alarm_only or self.pending[3]):
+                self.pending = None
+            if self.cancel is not None and (not alarm_only or self.alarm):
+                self.cancel.set()
+
+    def action(self, mode="short", frequency=BUZZER_FREQUENCY_HZ, menu=False):
+        if mode != "off":
+            duration = BUZZER_LONG_ACTION_SECONDS if mode == "long" else BUZZER_SHORT_ACTION_SECONDS
+            self._play((duration,), frequency=frequency, menu=menu)
+
+    def error(self, mode="short", frequency=BUZZER_FREQUENCY_HZ, alarm=False):
         if mode == "off":
             return
-
-        duration = (
-            BUZZER_LONG_ACTION_SECONDS
-            if mode == "long"
-            else BUZZER_SHORT_ACTION_SECONDS
-        )
-        self._play((duration,))
-
-    def error(self, mode="short"):
-        mode = str(mode or "short").lower()
-        if mode == "off":
-            return
-
-        if mode == "long":
-            duration = BUZZER_LONG_ERROR_SECONDS
-            gap = BUZZER_LONG_ERROR_GAP
-        else:
-            duration = BUZZER_SHORT_ERROR_SECONDS
-            gap = BUZZER_SHORT_ERROR_GAP
-
-        self._play((duration, duration), gap)
+        duration = BUZZER_LONG_ERROR_SECONDS if mode == "long" else BUZZER_SHORT_ERROR_SECONDS
+        gap = BUZZER_LONG_ERROR_GAP if mode == "long" else BUZZER_SHORT_ERROR_GAP
+        self._play((duration, duration), gap, frequency, alarm, error=True)
 
     def close(self):
+        self.silence()
+        worker = self.worker
+        if worker is not None:
+            worker.join(timeout=0.5)
         try:
             if self.device is not None:
                 self.device.value = 0
@@ -1268,6 +1395,142 @@ class FeedbackBuzzer:
         except Exception:
             pass
         self.device = None
+
+
+def jog_pins_valid():
+    pins = (JOG_UP_GPIO, JOG_DOWN_GPIO, JOG_SELECT_GPIO)
+    # SPI0, SPI1, I2C, UART, HAT EEPROM and configured peripherals.
+    reserved = {0, 1, 2, 3, 7, 8, 9, 10, 11, 14, 15,
+                LCD_DC, LCD_RST, TOUCH_IRQ_GPIO, BUZZER_GPIO}
+    if SPI_PORT == 1:
+        reserved.update((16, 17, 18, 19, 20, 21))
+    return len(set(pins)) == 3 and not (set(pins) & reserved)
+
+
+class JogSwitch:
+    """Three normally-open contacts to ground; callbacks enqueue UI events."""
+
+    def __init__(self):
+        self.buttons = []
+        self.events = queue.Queue(maxsize=8)
+        self.active = False
+        self.center_started = None
+
+    def _enqueue(self, event):
+        if self.active:
+            try:
+                self.events.put_nowait(event)
+            except queue.Full:
+                pass
+
+    def _center_down(self):
+        if self.active:
+            self.center_started = time.monotonic()
+
+    def _center_up(self):
+        started, self.center_started = self.center_started, None
+        if started is not None:
+            self._enqueue("back" if time.monotonic() - started >= JOG_BACK_SECONDS else "select")
+
+    def open(self):
+        if self.active:
+            return True
+        if not GPIOZERO_AVAILABLE or Button is None or not jog_pins_valid():
+            return False
+        try:
+            for pin in (JOG_UP_GPIO, JOG_DOWN_GPIO, JOG_SELECT_GPIO):
+                self.buttons.append(Button(pin, pull_up=True, bounce_time=JOG_DEBOUNCE_SECONDS))
+            up, down, center = self.buttons
+            up.when_pressed = lambda: self._enqueue("up")
+            down.when_pressed = lambda: self._enqueue("down")
+            center.when_pressed = self._center_down
+            center.when_released = self._center_up
+            self.active = True
+            return True
+        except Exception as exc:
+            print("Jog switch unavailable:", exc)
+            self.close()
+            return False
+
+    def close(self):
+        self.active = False
+        self.center_started = None
+        for button in self.buttons:
+            try:
+                button.close()
+            except Exception:
+                pass
+        self.buttons.clear()
+        while True:
+            try:
+                self.events.get_nowait()
+            except queue.Empty:
+                break
+
+    def next_event(self):
+        if self.active:
+            try:
+                return self.events.get_nowait()
+            except queue.Empty:
+                pass
+        return None
+
+
+class DVStreamWatchdog:
+    """Check capture metadata only, with one sleeping worker per live session."""
+
+    def __init__(self, prefix, path, size, started):
+        self.prefix = Path(prefix)
+        self.path = Path(path)
+        self.size = size
+        self.last_growth = started
+        self.lost = False
+        self.cancel = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _sample(self, now):
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            size = -1
+        if size > self.size:
+            self.size = size
+            self.last_growth = now
+            return
+        # A new numbered dvgrab clip is possible after a file split. Scan only
+        # when the cached active file has stopped growing, never each frame.
+        try:
+            newest = None
+            for path in self.prefix.parent.glob(self.prefix.name + "*"):
+                if path == self.path or path.suffix.lower() not in (".dv", ".m2t", ".m2ts", ".ts"):
+                    continue
+                # dvgrab uses monotonically numbered names within this prefix.
+                if path.name <= self.path.name:
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if stat.st_size > 0 and (newest is None or path.name > newest[0].name):
+                    newest = (path, stat.st_size)
+            if newest is not None:
+                self.path, self.size = newest
+                self.last_growth = now
+                return
+        except OSError:
+            pass
+        if now - self.last_growth >= DV_WATCHDOG_TIMEOUT:
+            self.lost = True
+
+    def _run(self):
+        while not self.cancel.wait(DV_WATCHDOG_INTERVAL):
+            self._sample(time.monotonic())
+            if self.lost:
+                return
+
+    def stop(self):
+        self.cancel.set()
 
 
 # ============================================================
@@ -1295,7 +1558,7 @@ class TapelessUI:
     SCROLL_RAIL_W = 46
     SCROLL_RAIL_X1 = WIDTH - SCROLL_RAIL_W
 
-    def __init__(self, device, touch=None, calibration=None):
+    def __init__(self, device, touch=None, calibration=None, jog_boot=False):
         self.device = device
         self.touch = touch
         self.calibration = calibration
@@ -1340,6 +1603,7 @@ class TapelessUI:
         self.footer_feedback = None
         self.scroll_feedback = None
         self.header_feedback = None
+        self.home_header_focus = None
         # Set briefly when Play on HDMI is requested without a connected sink.
         # draw_hdmi_icon() renders the normal HDMI marker in red during this state.
         self.hdmi_missing_flash = False
@@ -1356,6 +1620,18 @@ class TapelessUI:
         self.capture_process = None
         self.capture_log_handle = None
         self.capture_target = None
+        self.dv_watchdog = None
+        self.signal_lost = False
+        self.signal_alarm_muted = False
+        self.signal_acknowledged = False
+        self.signal_lost_elapsed = 0.0
+        self.signal_alarm_next = 0.0
+        self.signal_stop_deadline = 0.0
+        self.signal_stop_stage = 0
+        self.dv_capture_metadata_checked = 0.0
+        self.dv_capture_metadata_attempts = 0
+        self.dv_capture_metadata_thread = None
+        self.dv_capture_metadata_results = queue.SimpleQueue()
 
         # FireWire tape-deck session.  Tape mode keeps one interactive dvgrab
         # process alive so the touchscreen can drive AV/C transport commands
@@ -1510,6 +1786,16 @@ class TapelessUI:
         self.keyboard_shift = False
         self.keyboard_symbols = False
         self.keyboard_index = 0
+
+        self.jog = JogSwitch()
+        if jog_boot or self.settings["jog_enabled"]:
+            if self.jog.open():
+                if not self.settings["jog_enabled"]:
+                    self.settings["jog_enabled"] = True
+                    self.save_settings()
+            else:
+                self.settings["jog_enabled"] = False
+                self.show_error("Jog GPIO unavailable or conflicting")
 
         # Do not run V4L2/ALSA queries synchronously during UI startup.
         # The main loop schedules first discovery via poll_analog_hotplug().
@@ -2013,8 +2299,9 @@ class TapelessUI:
                 except Exception:
                     pass
 
-    def _set_dv_stream_standard_from_bytes(self, data, scan=None):
+    def _set_dv_stream_standard_from_bytes(self, data, scan=None, metadata=None):
         """Inspect raw DV/HDV bytes and cache a compact HOME source label."""
+        metadata = self if metadata is None else metadata
         if not data:
             return False
 
@@ -2023,42 +2310,43 @@ class TapelessUI:
         if self._is_mpeg_ts_bytes(data):
             info = self._probe_hdv_video_from_bytes(data)
             mode = self._hdv_mode_label(info, include_width=True)
-            self.dv_stream_standard = f"HDV {mode}" if mode else "HDV MPEG-2 TS"
+            metadata.dv_stream_standard = f"HDV {mode}" if mode else "HDV MPEG-2 TS"
 
             if info.get("interlaced"):
-                self.dv_stream_scan = "interlaced"
+                metadata.dv_stream_scan = "interlaced"
             elif str(info.get("field_order") or "").lower() == "progressive":
-                self.dv_stream_scan = "progressive"
+                metadata.dv_stream_scan = "progressive"
             else:
                 # Prevent repeated SD-DV scan attempts against MPEG-TS if the
                 # short sample was sufficient to identify HDV but not scan type.
-                self.dv_stream_scan = "unknown"
+                metadata.dv_stream_scan = "unknown"
             return True
 
         if len(data) < 4:
             return False
 
-        scan = str(scan or self.dv_stream_scan or "").lower()
+        scan = str(scan or metadata.dv_stream_scan or "").lower()
         if scan in ("progressive", "interlaced"):
-            self.dv_stream_scan = scan
+            metadata.dv_stream_scan = scan
 
         # IEC 61834 identifies the 625/50 vs 525/60 DV system, but that does
         # not by itself identify progressive acquisition. Progressive modes on
         # some consumer Handycams are carried inside the normal DV system.
         if data[3] & 0x80:
             if scan == "progressive":
-                self.dv_stream_standard = "PAL DV 720x576p25"
+                metadata.dv_stream_standard = "PAL DV 720x576p25"
             else:
-                self.dv_stream_standard = "PAL DV 720x576i50"
+                metadata.dv_stream_standard = "PAL DV 720x576i50"
         else:
             if scan == "progressive":
-                self.dv_stream_standard = "NTSC DV 720x480p29.97"
+                metadata.dv_stream_standard = "NTSC DV 720x480p29.97"
             else:
-                self.dv_stream_standard = "NTSC DV 720x480i59.94"
+                metadata.dv_stream_standard = "NTSC DV 720x480i59.94"
         return True
 
-    def _set_dv_audio_from_bytes(self, data):
+    def _set_dv_audio_from_bytes(self, data, metadata=None):
         """Probe DV/HDV audio characteristics from a short incoming sample."""
+        metadata = self if metadata is None else metadata
         if not data or shutil.which("ffprobe") is None:
             return False
         try:
@@ -2118,7 +2406,7 @@ class TapelessUI:
                 codec_text = codec_names.get(codec_name, codec_name.upper())
                 codec_text = f"{codec_text} " if codec_text else ""
 
-            self.dv_stream_audio = (
+            metadata.dv_stream_audio = (
                 f"{codec_text}{rate_text}{bit_text}{channel_text}"
             )
             return True
@@ -2323,16 +2611,13 @@ class TapelessUI:
         if self.capture_mode != "dv":
             return self.dv_stream_standard
 
+        # Never launch a second FireWire receiver during active capture.
+        if self.recording:
+            return self.dv_stream_standard
+
         if not self.firewire_camera_available():
             self.dv_stream_standard = ""
             return ""
-
-        # Never launch a second FireWire receiver during an active recording.
-        # The growing raw-DV file contains the same system flag and is safer to
-        # inspect locally.
-        if self.recording:
-            self._refresh_dv_standard_from_capture()
-            return self.dv_stream_standard
 
         # Likewise, do not compete with the interactive tape-deck dvgrab process.
         if self.dv_deck_running():
@@ -3244,11 +3529,24 @@ class TapelessUI:
         self.message_until = time.monotonic() + seconds
 
     def beep_action(self):
-        self.buzzer.action(self.buzzer_mode)
+        self.buzzer.action(self.buzzer_mode, self.settings["buzzer_frequency"])
+
+    def beep_menu(self):
+        if self.settings["buzzer_menu"]:
+            self.buzzer.action(self.buzzer_mode, self.settings["buzzer_frequency"], menu=True)
+
+    def beep_error(self, alarm=False):
+        if self.settings["buzzer_errors"]:
+            self.buzzer.error(self.buzzer_mode, self.settings["buzzer_frequency"], alarm=alarm)
+
+    def mute_signal_alarm(self):
+        if self.signal_lost:
+            self.signal_alarm_muted = True
+            self.buzzer.silence(alarm_only=True)
 
     def show_error(self, text, seconds=3.5):
         self.append_error_log(text)
-        self.buzzer.error(self.buzzer_mode)
+        self.beep_error()
         self.show_message(text, seconds)
 
     def update_message(self):
@@ -3256,6 +3554,7 @@ class TapelessUI:
             self.message = None
 
     def open_info(self, title, lines, parent=None):
+        self.mute_signal_alarm()
         # INFO pages are entered directly rather than via goto(). Give Sorny
         # the same forward level transition used by ordinary submenus.
         if (
@@ -3276,6 +3575,7 @@ class TapelessUI:
         self.info_scroll_time_offsets = {}
 
     def open_confirm(self, title, lines, callback, parent=None):
+        self.mute_signal_alarm()
         # CONFIRM pages also bypass goto(), so animate the forward level change
         # here. BACK/CANCEL then uses goto() and receives the reverse animation.
         if (
@@ -3404,6 +3704,7 @@ class TapelessUI:
             )
             return [
                 ("Touch calibration", "recalibrate"),
+                ("Jog switch: " + ("ON" if self.jog.active else "OFF"), "jog"),
                 (f"Font size: {size_label}", "font_size"),
                 (theme_row, "theme"),
                 (f"Buzzer: {self.buzzer_mode.title()}", "buzzer"),
@@ -3422,13 +3723,19 @@ class TapelessUI:
             ]
 
         if self.page == "buzzer":
-            short_mark = "  *" if self.buzzer_mode == "short" else ""
-            long_mark = "  *" if self.buzzer_mode == "long" else ""
-            off_mark = "  *" if self.buzzer_mode == "off" else ""
             return [
-                (f"Short{short_mark}", "buzzer_short"),
-                (f"Long{long_mark}", "buzzer_long"),
-                (f"Off{off_mark}", "buzzer_off"),
+                (f"Tone length: {self.buzzer_mode.title()}", "buzzer_length"),
+                ("Menu tones: " + ("ON" if self.settings["buzzer_menu"] else "OFF"), "buzzer_menu"),
+                ("Error tones: " + ("ON" if self.settings["buzzer_errors"] else "OFF"), "buzzer_errors"),
+                (f"Pitch: {self.settings['buzzer_frequency']} Hz", "buzzer_pitch"),
+                ("Wiring diagram", "buzzer_wiring"),
+            ]
+
+        if self.page == "jog":
+            return [
+                ("Jog: " + ("ON" if self.jog.active else "OFF"), "jog_toggle"),
+                ("Wiring diagram", "jog_wiring"),
+                ("Controls", "jog_help"),
             ]
 
         if self.page == "error_log":
@@ -3459,6 +3766,13 @@ class TapelessUI:
                 ("Wi-Fi networks", "wifi_networks"),
                 (f"Wi-Fi radio: {radio}", "wifi_toggle"),
                 (refresh_label, "network_refresh"),
+                ("Status icons", "status_icons"),
+            ]
+
+        if self.page == "status_icons":
+            return [
+                ("Ethernet: " + ("ON" if self.settings["show_lan_icon"] else "OFF"), "show_lan_icon"),
+                ("Wi-Fi: " + ("ON" if self.settings["show_wifi_icon"] else "OFF"), "show_wifi_icon"),
             ]
 
         if self.page == "wifi_networks":
@@ -3495,9 +3809,11 @@ class TapelessUI:
             "font_size": "FONT SIZE",
             "theme": "THEME",
             "buzzer": "BUZZER",
+            "jog": "JOG SWITCH",
             "error_log": "ERROR LOG",
             "power": "POWER",
             "network": "NETWORK",
+            "status_icons": "STATUS ICONS",
             "wifi_networks": "WI-FI NETWORKS",
             "wifi_password": "WI-FI PASSWORD",
             "info": self.info_title,
@@ -3527,9 +3843,11 @@ class TapelessUI:
             "font_size": "interface",
             "theme": "interface",
             "buzzer": "interface",
+            "jog": "interface",
             "error_log": "system",
             "power": self.power_return_page,
             "network": self.network_return_page,
+            "status_icons": "network",
             "wifi_networks": "network",
             "wifi_password": "wifi_networks",
             "info": self.info_parent,
@@ -3568,6 +3886,8 @@ class TapelessUI:
             return
 
         from_page = self.page
+        if page != "home":
+            self.mute_signal_alarm()
         if (
             page != from_page
             and page != "home"
@@ -3589,6 +3909,10 @@ class TapelessUI:
             self.stop_playback(show_message=False, restore_holding=False)
 
         self.page = page
+        if page == "home" and from_page != "home":
+            # HOME always returns to its primary footer controls.
+            self.home_header_focus = None
+            self.bottom_focus = 0
         self.selection = 0
         self.menu_scroll = 0
         self.footer_feedback = None
@@ -3660,6 +3984,8 @@ class TapelessUI:
             "menu",
             "theme",
             "buzzer",
+            "jog",
+            "status_icons",
             "power",
             "storage",
             "analog_modes",
@@ -3687,7 +4013,7 @@ class TapelessUI:
             "menu", "capture", "dv_tape", "analog_settings", "analog_modes",
             "analog_picture", "analog_control", "storage", "captures",
             "file_actions", "playback", "system", "interface", "font_size",
-            "theme", "buzzer", "error_log", "power", "network",
+            "theme", "buzzer", "jog", "error_log", "power", "network", "status_icons",
             "wifi_networks", "wifi_password", "info", "confirm",
         }
 
@@ -3726,7 +4052,7 @@ class TapelessUI:
             "device_status": "Quick overview of storage and inputs.",
             "network": "Configure network options and view status.",
             "network_refresh": "Update connection, address, and signal information.",
-            "interface": "Touchscreen, font, theme and buzzer settings.",
+            "interface": "Touchscreen, jog switch, font, theme and buzzer settings.",
             "power": "Restart or safely shut down CamPi.",
             "error_log": "Review CamPi errors and recent failures.",
             "credits": "Script version and contributors.",
@@ -3761,6 +4087,7 @@ class TapelessUI:
         target = (old_selection + direction) % len(menu)
         if target == old_selection:
             return
+        self.beep_menu()
 
         self.sorny_anim_anchor = old_selection
         # Smoothstep produces a quick camcorder-style roll without looking
@@ -3848,6 +4175,7 @@ class TapelessUI:
         page_count = self._sorny_block_page_count(menu)
         if page_count <= 1:
             return
+        self.beep_menu()
         current_page = self._sorny_block_page_start() // 4
         next_page = (current_page + (1 if direction > 0 else -1)) % page_count
         self.selection = min(next_page * 4, len(menu) - 1)
@@ -3884,9 +4212,33 @@ class TapelessUI:
         for _ in range(abs(int(delta))):
             self.animate_sorny_move(direction)
 
+    def home_focus_targets(self):
+        """Footer first; only actionable and visible header shortcuts follow."""
+        targets = [0, 1, 2, "power"]
+        if self.settings["show_lan_icon"]:
+            targets.append("lan")
+        if self.settings["show_wifi_icon"]:
+            targets.append("wifi")
+        return targets
+
+    def header_focused(self, icon):
+        return self.header_feedback == icon or (
+            self.page == "home" and self.jog.active and self.home_header_focus == icon
+        )
+
     def move(self, direction):
+        if not self.sorny_cylinder_enabled():
+            self.beep_menu()
         if self.page == "home":
-            self.bottom_focus = (self.bottom_focus + direction) % 3
+            targets = self.home_focus_targets()
+            current = self.home_header_focus if self.home_header_focus else self.bottom_focus
+            index = targets.index(current) if current in targets else 0
+            target = targets[(index + int(direction)) % len(targets)]
+            if isinstance(target, int):
+                self.bottom_focus = target
+                self.home_header_focus = None
+            else:
+                self.home_header_focus = target
             return
 
         if self.page == "dv_tape":
@@ -3941,7 +4293,10 @@ class TapelessUI:
 
     def press(self):
         if self.page == "home":
-            self.activate_footer_with_feedback(self.bottom_focus)
+            if self.home_header_focus in self.home_focus_targets():
+                self.activate_header_icon_with_feedback(self.home_header_focus)
+            else:
+                self.activate_footer_with_feedback(self.bottom_focus)
             return
 
         if self.page == "dv_tape":
@@ -3975,12 +4330,34 @@ class TapelessUI:
         if self.current_menu():
             self.activate_selection_with_feedback()
 
+    def poll_jog(self):
+        event = self.jog.next_event()
+        if event == "up":
+            self.move(-1)
+        elif event == "down":
+            self.move(1)
+        elif event == "select":
+            if self.page == "info":
+                self.activate_footer_with_feedback(0)
+            else:
+                self.press()
+        elif event == "back" and self.page == "home":
+            self.home_header_focus = None
+            self.bottom_focus = 0
+        elif event == "back":
+            if self.page in ("analog_control", "font_size"):
+                self.beep_menu()
+                self.back()
+            else:
+                self.activate_footer_with_feedback(0)
+
     def scroll_info_with_feedback(self, direction):
         max_scroll = max(0, len(self.info_lines) - self.INFO_VISIBLE_LINES)
         old_scroll = self.info_scroll
         self.info_scroll = int(clamp(self.info_scroll + int(direction), 0, max_scroll))
         if self.info_scroll == old_scroll:
             return
+        self.beep_menu()
         self.scroll_feedback = int(direction)
         self.render()
         time.sleep(0.07)
@@ -3993,6 +4370,7 @@ class TapelessUI:
         if absolute_index < 0 or absolute_index >= len(self.info_lines):
             return
 
+        self.beep_menu()
         now = time.monotonic()
         if absolute_index in self.info_scroll_paused:
             frozen_effective_time = self.info_scroll_paused.pop(absolute_index)
@@ -4011,7 +4389,7 @@ class TapelessUI:
         footer_top = HEIGHT - FOOTER_H
 
         # Persistent header network icons are direct touch shortcuts.
-        # LAN opens the general network/status area; Wi-Fi jumps straight
+        # LAN opens Connection Status directly; Wi-Fi jumps straight
         # to the Wi-Fi network picker/settings screen.
         if y < HEADER_H:
             # HOME shortcut: tapping the CamPi title opens the power menu. Keep
@@ -4020,12 +4398,13 @@ class TapelessUI:
             if self.page == "home" and x < 180:
                 self.activate_header_icon_with_feedback("power")
                 return
-            if 246 <= x < 280:
+            if 246 <= x < 280 and self.settings["show_lan_icon"]:
                 self.activate_header_icon_with_feedback("lan")
                 return
-            if x >= 280:
+            if x >= 280 and self.settings["show_wifi_icon"]:
                 self.activate_header_icon_with_feedback("wifi")
                 return
+            return
 
         if y >= footer_top:
             index = int(clamp(int(x / (WIDTH / 3)), 0, 2))
@@ -4041,6 +4420,7 @@ class TapelessUI:
 
         if self.page == "playback":
             if self.playback_seek_bar_hit(x, y):
+                self.beep_menu()
                 self.seek_playback_from_x(x)
                 return
             index = self.playback_control_at(x, y)
@@ -4052,6 +4432,7 @@ class TapelessUI:
         if self.page == "wifi_password":
             # The eye icon in the password field toggles masked/unmasked preview.
             if self.password_eye_hit(x, y):
+                self.beep_menu()
                 self.wifi_password_visible = not self.wifi_password_visible
                 self.render()
                 return
@@ -4194,6 +4575,12 @@ class TapelessUI:
                 self.activate_menu_item()
 
     def activate_header_icon_with_feedback(self, icon):
+        if icon == "lan" and not self.settings["show_lan_icon"]:
+            return
+        if icon == "wifi" and not self.settings["show_wifi_icon"]:
+            return
+        self.mute_signal_alarm()
+        self.beep_menu()
         # Render a visible pressed state before changing pages, matching the
         # feedback behaviour used by menu rows and footer buttons.
         self.header_feedback = icon
@@ -4209,18 +4596,21 @@ class TapelessUI:
             return
 
         if icon == "wifi":
-            if self.page not in ("network", "wifi_networks", "wifi_password"):
-                self.network_return_page = self.page
+            origin = self.info_parent if self.page == "info" else self.page
+            if origin not in ("network", "status_icons", "wifi_networks", "wifi_password"):
+                self.network_return_page = origin
             self.refresh_network_status(force=True)
             self.wifi_scan_checked = 0.0
             self.goto("wifi_networks")
             return
 
         if icon == "lan":
-            if self.page not in ("network", "wifi_networks", "wifi_password"):
-                self.network_return_page = self.page
-            self.refresh_network_status(force=True)
+            origin = self.info_parent if self.page == "info" else self.page
+            if origin not in ("network", "status_icons", "wifi_networks", "wifi_password"):
+                self.network_return_page = origin
+            # Route through goto to retain existing tape/playback cleanup.
             self.goto("network")
+            self.open_network_status()
             return
 
     def scroll_menu_with_feedback(self, direction):
@@ -4230,6 +4620,8 @@ class TapelessUI:
 
         old_selection = self.selection
         self.selection = int(clamp(self.selection + int(direction), 0, len(menu) - 1))
+        if self.selection != old_selection:
+            self.beep_menu()
         self.ensure_selection_visible()
 
         # Give both the arrow and the newly selected row visible feedback.
@@ -4254,7 +4646,13 @@ class TapelessUI:
         if index < 0 or index >= len(labels) or not labels[index]:
             return
 
+        if self.page == "home" and index in (0, 2):
+            self.mute_signal_alarm()
+        if not (self.page == "home" and index == 0) and not (self.page == "playback" and index == 1) and not (labels[index] == "SELECT"):
+            self.beep_menu()
         self.footer_feedback = index
+        if self.page == "home":
+            self.home_header_focus = None
         if self.page in ("home", "confirm"):
             self.bottom_focus = index
         self.render()
@@ -4353,7 +4751,7 @@ class TapelessUI:
                 self.adjust_font_size(-1)
             elif index == 1:
                 self.goto("interface")
-                self.selection = 1
+                self.selection = 2
                 self.ensure_selection_visible()
             elif index == 2:
                 self.adjust_font_size(1)
@@ -4399,6 +4797,8 @@ class TapelessUI:
             return
 
         _, action = menu[self.selection]
+        if action not in ("noop", "buzzer_length", "buzzer_pitch", "buzzer_menu"):
+            self.beep_menu()
 
         if self.page == "menu":
             if action == "capture" and self.recording:
@@ -4570,14 +4970,14 @@ class TapelessUI:
         if self.page == "interface":
             if action == "recalibrate":
                 self.confirm_recalibration()
+            elif action == "jog":
+                self.goto("jog")
             elif action == "font_size":
                 self.goto("font_size")
             elif action == "theme":
                 self.goto("theme")
             elif action == "buzzer":
                 self.goto("buzzer")
-                self.selection = {"short": 0, "long": 1, "off": 2}.get(self.buzzer_mode, 0)
-                self.ensure_selection_visible()
             return
 
         if self.page == "theme":
@@ -4591,28 +4991,60 @@ class TapelessUI:
                 theme = self.set_ui_theme(theme_map[action], save=True)
                 label = self.theme_label()
                 self.goto("interface")
-                self.selection = 2
+                self.selection = 3
                 self.ensure_selection_visible()
                 self.show_message(f"Theme: {label}", 1.8)
                 self.render()
             return
 
         if self.page == "buzzer":
-            mode_map = {
-                "buzzer_short": "short",
-                "buzzer_long": "long",
-                "buzzer_off": "off",
-            }
-            if action in mode_map:
-                mode = mode_map[action]
+            if action == "buzzer_length":
+                modes = ("short", "long", "off")
+                mode = modes[(modes.index(self.buzzer_mode) + 1) % len(modes)]
                 self.settings["buzzer_mode"] = mode
                 self.save_settings()
                 if mode != "off":
-                    self.buzzer.action(mode)
+                    self.beep_action()
+                else:
+                    self.buzzer.silence()
                 self.show_message(f"Buzzer: {mode.upper()}", 1.5)
-                self.goto("buzzer")
-                self.selection = {"short": 0, "long": 1, "off": 2}[mode]
-                self.ensure_selection_visible()
+            elif action in ("buzzer_menu", "buzzer_errors"):
+                self.settings[action] = not self.settings[action]
+                self.save_settings()
+                if not self.settings[action] and action == "buzzer_errors":
+                    self.buzzer.silence(alarm_only=True)
+                elif self.settings[action] and action == "buzzer_menu":
+                    self.beep_menu()
+            elif action == "buzzer_pitch":
+                index = BUZZER_FREQUENCIES.index(self.settings["buzzer_frequency"])
+                self.settings["buzzer_frequency"] = BUZZER_FREQUENCIES[(index + 1) % len(BUZZER_FREQUENCIES)]
+                self.save_settings()
+                self.beep_action()
+            elif action == "buzzer_wiring":
+                self.open_info("BUZZER WIRING", [], parent="buzzer")
+            return
+
+        if self.page == "jog":
+            if action == "jog_toggle":
+                if self.jog.active:
+                    if not self.touch_enabled:
+                        self.show_error("Calibrate touch before disabling jog")
+                        return
+                    self.jog.close()
+                    self.home_header_focus = None
+                elif not self.jog.open():
+                    self.show_error("Jog GPIO unavailable or conflicting")
+                    return
+                self.settings["jog_enabled"] = self.jog.active
+                self.save_settings()
+                self.show_message("Jog enabled" if self.jog.active else "Jog disabled")
+            elif action == "jog_wiring":
+                self.open_info("JOG WIRING", [], parent="jog")
+            elif action == "jog_help":
+                self.open_info("JOG CONTROLS", [
+                    "Up/down: Move or adjust", "Centre tap: Select", "Centre hold: Back (0.7s)",
+                    "Momentary contacts to GND", "3.3V GPIO only; no external voltage",
+                ], parent="jog")
             return
 
         if self.page == "error_log":
@@ -4628,6 +5060,8 @@ class TapelessUI:
         if self.page == "network":
             if action == "network_status":
                 self.open_network_status()
+            elif action == "status_icons":
+                self.goto("status_icons")
             elif action == "wifi_networks":
                 self.refresh_wifi_networks(force=True)
                 self.goto("wifi_networks")
@@ -4650,6 +5084,12 @@ class TapelessUI:
                 self.network_refresh_feedback_until = time.monotonic() + 3.5
                 self.show_message(summary, 2.5)
                 self.render()
+            return
+
+        if self.page == "status_icons":
+            if action in ("show_lan_icon", "show_wifi_icon"):
+                self.settings[action] = not self.settings[action]
+                self.save_settings()
             return
 
         if self.page == "wifi_networks":
@@ -5489,6 +5929,7 @@ class TapelessUI:
                 start_new_session=True,
             )
 
+            initial_capture = None
             if self.capture_mode == "dv":
                 # Do not announce REC merely because dvgrab spawned. Confirm it
                 # survives startup and actually creates a native capture file.
@@ -5504,8 +5945,16 @@ class TapelessUI:
                         candidates = []
                         for extension in ("*.dv", "*.m2t", "*.m2ts", "*.ts"):
                             candidates.extend(prefix.parent.glob(prefix.name + extension))
-                        if any(item.is_file() and item.stat().st_size > 0 for item in candidates):
-                            output_seen = True
+                        for item in sorted(candidates, reverse=True):
+                            try:
+                                size = item.stat().st_size
+                            except OSError:
+                                continue
+                            if size > 0:
+                                initial_capture = (item, size)
+                                output_seen = True
+                                break
+                        if output_seen:
                             break
                     except Exception:
                         pass
@@ -5544,18 +5993,48 @@ class TapelessUI:
 
             self.recording = True
             self.record_started = time.monotonic()
+            self.dv_capture_metadata_checked = 0.0
+            self.dv_capture_metadata_attempts = 0
+            if initial_capture is not None:
+                self.dv_watchdog = DVStreamWatchdog(self.capture_target, *initial_capture, self.record_started)
             self.refresh_hdmi_holding(force=True)
             self.beep_action()
             self.show_message(f"Recording to {storage_name}", 2.0)
 
         except Exception as exc:
+            if self.dv_watchdog is not None:
+                self.dv_watchdog.stop()
+                self.dv_watchdog = None
+            process = self.capture_process
+            if process is not None and process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGINT)
+                    process.wait(timeout=3)
+                except Exception:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=1)
+                    except Exception:
+                        pass
             self.capture_process = None
             self.recording = False
             self.record_started = None
             self._close_capture_log()
             self.show_error(f"Capture failed: {exc}", 4.0)
 
-    def stop_recording(self):
+    def stop_recording(self, force=False):
+        self.mute_signal_alarm()
+        if self.signal_lost and self.capture_process is not None and not force:
+            if self.capture_process.poll() is None:
+                self.signal_acknowledged = True
+                return
+        self.signal_acknowledged = False
+        if self.dv_watchdog is not None:
+            self.dv_watchdog.stop()
+            self.dv_watchdog = None
+        was_interrupted = self.signal_lost
+        self.signal_lost = False
+        self.signal_alarm_muted = False
         if self.dv_deck_recording or self.dv_deck_record_pending:
             self.dv_tape_stop()
             return
@@ -5582,6 +6061,11 @@ class TapelessUI:
         self._close_capture_log()
         self.refresh_hdmi_holding(force=True)
         self.beep_action()
+        if was_interrupted:
+            self.dv_stream_standard = ""
+            self.dv_stream_scan = ""
+            self.dv_stream_audio = ""
+            self.dv_stream_checked = 0.0
         self.show_message("Capture stopped", 2.5)
 
     def _close_capture_log(self):
@@ -5593,18 +6077,115 @@ class TapelessUI:
             pass
         self.capture_log_handle = None
 
+    def _latch_signal_loss(self, now, reason):
+        if self.signal_lost:
+            return
+        self.signal_lost = True
+        self.signal_acknowledged = False
+        self.signal_alarm_muted = self.page != "home"
+        last_growth = self.dv_watchdog.last_growth if self.dv_watchdog else now
+        self.signal_lost_elapsed = max(0.0, last_growth - self.record_started)
+        if self.dv_watchdog is not None:
+            self.dv_watchdog.stop()
+            self.dv_watchdog = None
+        self.signal_alarm_next = now
+        self.signal_stop_stage = 0
+        self.signal_stop_deadline = now
+        self.append_error_log(f"Live DV/HDV interrupted: {reason}")
+        self._append_capture_log(f"SIGNAL LOST: {reason}")
+
+    def _poll_signal_loss(self, now):
+        # Escalate only if the receiver fails to exit, without waiting on the UI.
+        process = self.capture_process
+        if process is not None:
+            if process.poll() is not None:
+                self.capture_process = None
+                self._close_capture_log()
+            elif now >= self.signal_stop_deadline and self.signal_stop_stage < 3:
+                sig, delay = ((signal.SIGINT, 3.0), (signal.SIGTERM, 2.0), (signal.SIGKILL, 0.0))[self.signal_stop_stage]
+                try:
+                    os.killpg(process.pid, sig)
+                except OSError:
+                    pass
+                self.signal_stop_stage += 1
+                self.signal_stop_deadline = now + delay
+        if self.signal_acknowledged and self.capture_process is None:
+            self.stop_recording()
+            return
+        if self.page != "home":
+            self.mute_signal_alarm()
+        if not self.signal_alarm_muted and now >= self.signal_alarm_next:
+            self.signal_alarm_next = now + SIGNAL_ALARM_INTERVAL
+            self.beep_error(alarm=True)
+
+    def _schedule_live_dv_metadata(self, now):
+        while True:
+            try:
+                process, metadata = self.dv_capture_metadata_results.get_nowait()
+            except queue.Empty:
+                break
+            if process is self.capture_process:
+                if metadata.dv_stream_standard:
+                    if (metadata.dv_stream_standard != "HDV MPEG-2 TS"
+                            or not self.dv_stream_standard
+                            or not self.dv_stream_standard.startswith("HDV")):
+                        self.dv_stream_standard = metadata.dv_stream_standard
+                        self.dv_stream_scan = metadata.dv_stream_scan
+                if metadata.dv_stream_audio:
+                    self.dv_stream_audio = metadata.dv_stream_audio
+        if (self.dv_capture_metadata_attempts > 0 and self.dv_stream_standard
+                and self.dv_stream_standard != "HDV MPEG-2 TS"
+                and self.dv_stream_scan and self.dv_stream_audio):
+            return
+        if self.dv_capture_metadata_attempts >= DV_CAPTURE_METADATA_ATTEMPTS:
+            return
+        if now - self.dv_capture_metadata_checked < DV_CAPTURE_METADATA_INTERVAL:
+            return
+        if self.dv_capture_metadata_thread and self.dv_capture_metadata_thread.is_alive():
+            return
+        if self.dv_watchdog is None:
+            return
+        self.dv_capture_metadata_checked = now
+        self.dv_capture_metadata_attempts += 1
+        process = self.capture_process
+        path = self.dv_watchdog.path
+        metadata = SimpleNamespace(dv_stream_standard="", dv_stream_scan=self.dv_stream_scan,
+                                   dv_stream_audio="")
+        audio_missing = not self.dv_stream_audio
+
+        def worker():
+            try:
+                with path.open("rb") as fh:
+                    data = fh.read(3145728)
+                if not self._is_mpeg_ts_bytes(data) and not metadata.dv_stream_scan:
+                    metadata.dv_stream_scan = self._detect_dv_scan_from_bytes(data)
+                self._set_dv_stream_standard_from_bytes(data, metadata=metadata)
+                if audio_missing:
+                    self._set_dv_audio_from_bytes(data, metadata=metadata)
+                self.dv_capture_metadata_results.put((process, metadata))
+            except Exception:
+                pass
+
+        self.dv_capture_metadata_thread = threading.Thread(target=worker, daemon=True)
+        self.dv_capture_metadata_thread.start()
+
     def poll_capture(self):
         self.poll_dv_deck()
         self.poll_playback()
-
-        if self.recording and self.capture_mode == "dv" and (
-            not self.dv_stream_standard or not self.dv_stream_scan
-        ):
-            self._refresh_dv_standard_from_capture()
-
+        now = time.monotonic()
+        if self.signal_lost:
+            self._poll_signal_loss(now)
+            return
         if not self.recording or self.capture_process is None:
             return
         code = self.capture_process.poll()
+        if self.capture_mode == "dv":
+            if code is not None or (self.dv_watchdog and self.dv_watchdog.lost):
+                reason = f"receiver exited (code {code})" if code is not None else "no recording data for 6s"
+                self._latch_signal_loss(now, reason)
+                self._poll_signal_loss(now)
+                return
+            self._schedule_live_dv_metadata(now)
         if code is not None:
             self.recording = False
             self.record_started = None
@@ -6493,6 +7074,8 @@ class TapelessUI:
         return None
 
     def activate_playback_control_with_feedback(self, index):
+        if index != 1:
+            self.beep_menu()
         self.playback_feedback = index
         self.render()
         time.sleep(0.08)
@@ -7389,6 +7972,7 @@ class TapelessUI:
         return list("1234567890") + letters1 + letters2 + letters3
 
     def activate_keyboard_key(self, key):
+        self.beep_menu()
         if key == "SHIFT":
             self.keyboard_shift = not self.keyboard_shift
             return
@@ -7537,7 +8121,7 @@ class TapelessUI:
 
         self.open_confirm(
             "RECALIBRATE?",
-            ["Only needed if touch", "alignment becomes incorrect."],
+            ["Touchscreen required.", "Tap the displayed targets."],
             do_recalibrate,
             parent="system",
         )
@@ -7682,38 +8266,40 @@ class TapelessUI:
         state = self.refresh_network_status()
         cy = 16
 
-        # LAN: 20x18 RJ45-style port, centre-aligned with the other status icons.
-        cx = 258
-        if self.header_feedback == "lan":
-            draw.rounded_rectangle((246, 3, 270, 29), radius=4, fill=SELECTED, outline=ACCENT, width=2)
-        colour = GREEN if state.get("lan_connected") else TEXT_DIM
-        draw.rounded_rectangle((cx - 9, cy - 6, cx + 9, cy + 5), radius=2, outline=colour, width=2)
-        for pin_x in (cx - 5, cx - 1, cx + 3):
-            draw.line((pin_x, cy - 6, pin_x, cy - 2), fill=colour, width=1)
-        draw.line((cx - 5, cy + 8, cx + 5, cy + 8), fill=colour, width=2)
-        draw.line((cx, cy + 5, cx, cy + 8), fill=colour, width=2)
-        if not state.get("lan_connected"):
-            draw.line((cx - 9, cy - 8, cx + 9, cy + 8), fill=RED, width=2)
+        if self.settings["show_lan_icon"]:
+            # LAN: 20x18 RJ45-style port, centre-aligned with the other status icons.
+            cx = 258
+            if self.header_focused("lan"):
+                draw.rounded_rectangle((246, 3, 270, 29), radius=4, fill=SELECTED, outline=ACCENT, width=2)
+            colour = GREEN if state.get("lan_connected") else TEXT_DIM
+            draw.rounded_rectangle((cx - 9, cy - 6, cx + 9, cy + 5), radius=2, outline=colour, width=2)
+            for pin_x in (cx - 5, cx - 1, cx + 3):
+                draw.line((pin_x, cy - 6, pin_x, cy - 2), fill=colour, width=1)
+            draw.line((cx - 5, cy + 8, cx + 5, cy + 8), fill=colour, width=2)
+            draw.line((cx, cy + 5, cx, cy + 8), fill=colour, width=2)
+            if not state.get("lan_connected"):
+                draw.line((cx - 9, cy - 8, cx + 9, cy + 8), fill=RED, width=2)
 
-        # Wi-Fi: 20x18 arc glyph, centred on the same y axis.
-        cx = 294
-        if self.header_feedback == "wifi":
-            draw.rounded_rectangle((282, 3, 318, 29), radius=4, fill=SELECTED, outline=ACCENT, width=2)
-        connected = state.get("wifi_connected")
-        signal = int(state.get("wifi_signal", 0) or 0)
-        levels = 1 + (1 if signal >= 35 else 0) + (1 if signal >= 65 else 0) if connected else 0
-        arcs = [
-            (cx - 9, cy - 8, cx + 9, cy + 10),
-            (cx - 6, cy - 5, cx + 6, cy + 7),
-            (cx - 3, cy - 2, cx + 3, cy + 4),
-        ]
-        for i, box in enumerate(arcs):
-            needed = 3 - i
-            colour = GREEN if levels >= needed else TEXT_DIM
-            draw.arc(box, start=215, end=325, fill=colour, width=2)
-        draw.ellipse((cx - 2, cy + 6, cx + 2, cy + 10), fill=GREEN if connected else TEXT_DIM)
-        if not connected:
-            draw.line((cx - 9, cy - 8, cx + 9, cy + 8), fill=RED, width=2)
+        if self.settings["show_wifi_icon"]:
+            # Wi-Fi: 20x18 arc glyph, centred on the same y axis.
+            cx = 294
+            if self.header_focused("wifi"):
+                draw.rounded_rectangle((282, 3, 318, 29), radius=4, fill=SELECTED, outline=ACCENT, width=2)
+            connected = state.get("wifi_connected")
+            signal = int(state.get("wifi_signal", 0) or 0)
+            levels = 1 + (1 if signal >= 35 else 0) + (1 if signal >= 65 else 0) if connected else 0
+            arcs = [
+                (cx - 9, cy - 8, cx + 9, cy + 10),
+                (cx - 6, cy - 5, cx + 6, cy + 7),
+                (cx - 3, cy - 2, cx + 3, cy + 4),
+            ]
+            for i, box in enumerate(arcs):
+                needed = 3 - i
+                colour = GREEN if levels >= needed else TEXT_DIM
+                draw.arc(box, start=215, end=325, fill=colour, width=2)
+            draw.ellipse((cx - 2, cy + 6, cx + 2, cy + 10), fill=GREEN if connected else TEXT_DIM)
+            if not connected:
+                draw.line((cx - 9, cy - 8, cx + 9, cy + 8), fill=RED, width=2)
 
     def draw_hdmi_icon(self, draw):
         connected = self.refresh_hdmi_detection()
@@ -7798,7 +8384,7 @@ class TapelessUI:
             width=1,
         )
 
-        if self.page == "home" and self.header_feedback == "power":
+        if self.page == "home" and self.header_focused("power"):
             # Match the brief pressed feedback used by the network shortcuts.
             # Keep it behind the HOME title and clear of the HDMI/LAN/Wi-Fi area.
             feedback_right = min(178, title_right - 4)
@@ -7852,14 +8438,14 @@ class TapelessUI:
             )
 
         # Recording dot is deliberately separated from the HDMI text mark.
-        if self.recording:
+        if self.recording and not self.signal_lost:
             draw.ellipse((172, 10, 184, 22), fill=SONY_RED, outline=TEXT, width=1)
 
         self.draw_hdmi_icon(draw)
         self.draw_network_icons(draw)
 
     def draw_home(self, draw):
-        source_available = self.selected_source_available()
+        source_available = False if self.signal_lost else self.selected_source_available()
         sorny = self.ui_theme == "sorny"
         panafonics = self.ui_theme == "panafonics"
         jayvc = self.ui_theme == "jayvc"
@@ -7897,7 +8483,14 @@ class TapelessUI:
             warning_colour = AMBER
             dim_colour = TEXT_DIM
 
-        if self.recording:
+        if self.signal_lost:
+            if self.signal_alarm_muted or int(time.monotonic() * 4) % 2 == 0:
+                centered_text(draw, (8, 33, WIDTH - 8, 59), "SIGNAL LOST",
+                              FONT_STATUS_BOLD, warning_colour, fontmode="1")
+            centered_text(draw, (8, 60, WIDTH - 8, 84),
+                          format_elapsed(self.signal_lost_elapsed), FONT_STATUS_BOLD,
+                          warning_colour, fontmode="1")
+        elif self.recording:
             # Sony-style recording readout: REC and elapsed time share one
             # horizontal band, avoiding the vertical collision seen with large
             # status fonts while keeping both immediately legible.
@@ -7966,7 +8559,10 @@ class TapelessUI:
             background=home_bg,
         )
 
-        if not source_available:
+        if self.signal_lost:
+            video_text = "RECORDING INTERRUPTED"
+            video_colour = warning_colour
+        elif not source_available:
             video_text = self.selected_source_offline_text()
             video_colour = warning_colour
         elif self.capture_mode == "analog":
@@ -8051,7 +8647,11 @@ class TapelessUI:
             background=home_bg,
         )
 
-        if self.message:
+        if self.signal_lost:
+            centered_text(draw, (8, 180, WIDTH - 8, HEIGHT - FOOTER_H - 2),
+                          "Stopping capture..." if self.signal_acknowledged else "Press STOP to clear",
+                          FONT_TINY, warning_colour)
+        elif self.message:
             centered_text(
                 draw,
                 (8, 180, WIDTH - 8, HEIGHT - FOOTER_H - 2),
@@ -8133,6 +8733,10 @@ class TapelessUI:
             return JAYVC_GREEN
         if action in ("set_analog", "analog_settings", "analog_picture") or action.startswith("analog_control::"):
             return JAYVC_MAGENTA
+        if action.startswith("jog"):
+            return JAYVC_MAGENTA
+        if action in ("status_icons", "show_lan_icon", "show_wifi_icon"):
+            return JAYVC_CYAN
         if action.startswith("buzzer"):
             return JAYVC_GREEN
         return JAYVC_FRAME_HI
@@ -8694,6 +9298,10 @@ class TapelessUI:
             return SONY_YELLOW
         if action in ("theme", "theme_default", "theme_sorny", "theme_panafonics", "theme_jayvc"):
             return SONY_MAGENTA
+        if action.startswith("jog"):
+            return SONY_CYAN
+        if action in ("status_icons", "show_lan_icon", "show_wifi_icon"):
+            return SONY_CYAN
         if action.startswith("buzzer"):
             return SONY_GREEN
 
@@ -8832,6 +9440,17 @@ class TapelessUI:
             draw.arc((cx - 8, cy - 5, cx + 8, cy + 9), 205, 335, fill=colour, width=2)
             draw.ellipse((cx - 2, cy + 5, cx + 2, cy + 9), fill=colour)
 
+        def status_visibility():
+            # Eye below a miniature status strip: visibility rather than
+            # network connectivity. Drawn with the existing 24px glyph palette.
+            draw.rectangle((cx - 11, cy - 10, cx + 11, cy - 4), outline=colour, width=1)
+            for dx, h in ((3, 1), (6, 2), (9, 3)):
+                draw.line((cx + dx, cy - 5, cx + dx, cy - 5 - h), fill=colour, width=1)
+            draw.line((cx - 8, cy - 7, cx - 3, cy - 7), fill=colour, width=1)
+            draw.arc((cx - 10, cy - 6, cx + 10, cy + 15), 210, 330, fill=colour, width=2)
+            draw.arc((cx - 10, cy - 8, cx + 10, cy + 13), 30, 150, fill=colour, width=2)
+            draw.ellipse((cx - 3, cy + 1, cx + 3, cy + 7), outline=colour, width=2)
+
         def connection():
             # Two linked nodes, visually distinct from the Wi-Fi radio icon.
             draw.ellipse((cx - 11, cy - 5, cx - 3, cy + 3), outline=colour, width=2)
@@ -8886,6 +9505,15 @@ class TapelessUI:
             draw.ellipse((cx - 10, cy - 8, cx + 10, cy + 8), outline=colour, width=2)
             for px, py in ((-4, -3), (2, -4), (5, 2)):
                 draw.ellipse((cx + px - 1, cy + py - 1, cx + px + 1, cy + py + 1), fill=colour)
+
+        def jog_dial():
+            draw.ellipse((cx - 8, cy - 8, cx + 8, cy + 8), outline=colour, width=2)
+            draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), outline=colour, width=1)
+            draw.line((cx + 3, cy - 3, cx + 6, cy - 6), fill=colour, width=2)
+            draw.polygon([(cx - 11, cy), (cx - 9, cy - 3), (cx - 9, cy + 3)], fill=colour)
+            draw.polygon([(cx + 11, cy), (cx + 9, cy - 3), (cx + 9, cy + 3)], fill=colour)
+            draw.line((cx - 2, cy - 11, cx + 2, cy - 11), fill=colour, width=2)
+            draw.line((cx - 2, cy + 11, cx + 2, cy + 11), fill=colour, width=2)
 
         def speaker():
             draw.rectangle((cx - 10, cy - 4, cx - 5, cy + 4), fill=colour)
@@ -8943,8 +9571,12 @@ class TapelessUI:
             usb()
         elif action == "device_status":
             info()
-        elif action == "network_status":
+        elif action == "status_icons":
+            status_visibility()
+        elif action in ("network_status", "show_lan_icon"):
             connection()
+        elif action == "show_wifi_icon":
+            wifi()
         elif action in ("network", "wifi_networks", "wifi_toggle"):
             wifi()
         elif action == "network_refresh":
@@ -8965,6 +9597,8 @@ class TapelessUI:
             text_icon()
         elif action in ("theme", "theme_default", "theme_sorny", "theme_panafonics", "theme_jayvc"):
             palette()
+        elif action.startswith("jog"):
+            jog_dial()
         elif action.startswith("buzzer"):
             speaker()
         elif action == "file_info":
@@ -9464,7 +10098,38 @@ class TapelessUI:
         if self.message:
             draw.text((10, HEIGHT - FOOTER_H - 18), safe_text(self.message, 42), font=FONT_SMALL, fill=warning_colour)
 
+    def draw_wiring(self, draw, jog=False):
+        """Static point-to-point wiring diagram for the 40-pin Pi header."""
+        if jog:
+            rows = [("UP", JOG_UP_GPIO), ("DOWN", JOG_DOWN_GPIO), ("CENTRE", JOG_SELECT_GPIO)]
+            left_labels = [name for name, _ in rows] + ["COMMON"]
+            right_labels = [f"GPIO {pin} / pin {BCM_HEADER_PINS.get(pin, '?')}" for _, pin in rows] + ["GND / pin 34"]
+            notes = ("Momentary contacts; internal pull-ups", "No VCC needed. Never apply 5V to GPIO.")
+        else:
+            left_labels = ["SIG / I/O", "VCC", "GND"]
+            right_labels = [f"GPIO {BUZZER_GPIO} / pin {BCM_HEADER_PINS.get(BUZZER_GPIO, '?')}", "5V / pin 2*", "GND / pin 34"]
+            notes = ("*Use 3.3V pin 1 if module is rated for it.", "SIG must be 3.3V-safe; level shift if not.")
+        bg = SORNY_BG if self.ui_theme == "sorny" else (JAYVC_BG if self.ui_theme == "jayvc" else BG)
+        draw.rectangle((0, HEADER_H, WIDTH, HEIGHT - FOOTER_H), fill=bg)
+        draw.rounded_rectangle((7, 38, 111, 148), radius=4, outline=TEXT_DIM, fill=PANEL)
+        draw.rounded_rectangle((183, 38, 313, 148), radius=4, outline=TEXT_DIM, fill=PANEL)
+        centered_text(draw, (8, 39, 110, 58), "JOG" if jog else "BUZZER", FONT_SMALL, TEXT)
+        centered_text(draw, (184, 39, 312, 58), "PI HEADER", FONT_SMALL, TEXT)
+        for i, (left, right) in enumerate(zip(left_labels, right_labels)):
+            y = 68 + i * 22
+            colour = (180, 185, 190) if "GND" in right else (SONY_YELLOW if left == "VCC" else SONY_CYAN)
+            draw_text(draw, (13, y - 7), left, FONT_TINY, TEXT)
+            draw_text(draw, (190, y - 7), right, FONT_TINY, TEXT)
+            draw.line((111, y, 183, y), fill=colour, width=2)
+            draw.ellipse((108, y-3, 114, y+3), fill=colour)
+            draw.ellipse((180, y-3, 186, y+3), fill=colour)
+        for i, note in enumerate(notes):
+            centered_text(draw, (3, 151 + i * 17, WIDTH - 3, 168 + i * 17), note, FONT_TINY, TEXT)
+
     def draw_info(self, draw):
+        if self.info_title in ("BUZZER WIRING", "JOG WIRING"):
+            self.draw_wiring(draw, jog=self.info_title == "JOG WIRING")
+            return
         """Shared structured renderer for status, overview and detail screens."""
         sorny = self.ui_theme == "sorny"
         jayvc = self.ui_theme == "jayvc" and not self.hdmi_playback_context()
@@ -10017,7 +10682,9 @@ class TapelessUI:
             focused = False
             if self.footer_feedback == i:
                 focused = True
-            elif self.page in ("home", "confirm") and self.bottom_focus == i:
+            elif self.page == "home" and self.home_header_focus is None and self.bottom_focus == i:
+                focused = True
+            elif self.page == "confirm" and self.bottom_focus == i:
                 focused = True
             elif self.page == "wifi_password":
                 keys = self.keyboard_keys()
@@ -10136,6 +10803,8 @@ class TapelessUI:
                 outline=outline,
                 width=2 if (focused or active_record_button) else 1,
             )
+            if self.jog.active and focused:
+                draw.rectangle((x1 + 5, top + 5, x2 - 5, HEIGHT - 5), outline=ACCENT, width=2)
             if sorny_footer:
                 # Use the same button font family as the front HOME screen,
                 # retaining the crisp 1-bit Sorny footer rendering.
@@ -10232,12 +10901,22 @@ def main():
     device = create_display()
 
     touch = None
-    calibration = None
+    calibration = load_touch_calibration()
+    jog_boot = load_settings()["jog_enabled"] or os.environ.get("CAMPI_JOG_ENABLED", "").lower() in ("1", "true", "yes", "on")
+    if not jog_boot and calibration is None and GPIOZERO_AVAILABLE and jog_pins_valid():
+        bootstrap = None
+        try:
+            bootstrap = Button(JOG_SELECT_GPIO, pull_up=True)
+            jog_boot = bootstrap.is_pressed
+        except Exception:
+            pass
+        finally:
+            if bootstrap is not None:
+                bootstrap.close()
 
     try:
         touch = XPT2046(bus=SPI_PORT, device=TOUCH_SPI_DEVICE, speed=TOUCH_SPI_SPEED)
-        calibration = load_touch_calibration()
-        if calibration is None:
+        if calibration is None and not jog_boot:
             calibration = calibrate_touch(device, touch)
     except Exception as exc:
         print("Touch unavailable:", exc)
@@ -10245,11 +10924,13 @@ def main():
             touch.close()
         touch = None
         calibration = None
+        jog_boot = True
 
     ui = TapelessUI(
         device,
         touch=touch,
         calibration=calibration,
+        jog_boot=jog_boot,
     )
     # HDMI remains untouched at startup. It is acquired only when the user
     # enters Recordings / playback.
@@ -10301,6 +10982,12 @@ def main():
         while True:
             ui.poll_capture()
             ui.poll_analog_hotplug()
+            ui.poll_jog()
+            if ui.calibration is not calibration:
+                calibration = ui.calibration
+                touch_armed = False
+                touch_release_since = None
+                touch_session = False
             now = time.monotonic()
 
             if touch is not None and calibration is not None:
@@ -10375,11 +11062,12 @@ def main():
 
     finally:
         if ui.recording:
-            ui.stop_recording()
+            ui.stop_recording(force=True)
         ui._stop_dv_stream_probe()
         ui.close_dv_deck(show_message=False)
         ui.stop_playback(show_message=False, restore_holding=False)
         ui._stop_hdmi_holding()
+        ui.jog.close()
         ui.buzzer.close()
         if touch is not None:
             touch.close()

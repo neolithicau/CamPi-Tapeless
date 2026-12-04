@@ -4,6 +4,19 @@
 
 CamPi turns a Raspberry Pi 5 into a self-contained **direct-to-edit video capture unit** for DV/HDV camcorders, DV/HDV tape decks and analog sources (including analog camcorders). Instead of requiring a chain of devices and conversion steps, this **directly records a native FireWire DV/HDV stream (or a USB dongle-based analog capture feed) to an SD card or attached USB storage device**, then makes the resulting raw files available for editing or archiving.
 
+
+## Latest updates
+
+The latest release introduces:
+
+- **Physical navigation controls:** Optional jog/dial controls for operating CamPi without a touchscreen.
+- **Improved live DV stream error handling:** A flashing 'Stream interrupted' message and audible error tones when the incoming stream is disrupted.
+- **Improved DV audio detection:** More reliable identification and handling of 12-bit and 16-bit DV audio streams.
+- **Enhanced DV Tape Deck error handling:** Improved detection and handling of capture errors (experimental).
+- **General fixes and refinements:** Additional bug fixes, stability improvements and optimisations.
+
+See the [Releases](../../releases) page for the full changelog.
+---
 Designed for enthusiasts working with legacy camcorders and video equipment, CamPi is a DIY alternative for tapeless camcorder recording, H/DV transfer and digital video archiving. At the time of writing, all of the off-the-shelf options for tapeless camcorders do not interface with FireWire, and while there are several projects on the way in that space, I wanted one a bit quicker than that. Firewire was the original goal, and then I just kept expanding with additional features as outlined below.
 
 >My original build uses a **Pi 5 1gb, Raspberry Pi OS Lite 64-bit, PCIe TO MiniPCIe Adapter, a Startech PCIe-to-FireWire card (MPEX1394B3), and a 320 × 240 SPI touchscreen (Aliexpress / SHCHV 2.4inch display)**, and a little 5v buzzer on GPIO 16 (optional) for audible confirmation of recording start/stop. My capture directories are also shared via SAMBA on any connected Wifi, but that's a seperate set of optional configs which is out of the scope of this script.
