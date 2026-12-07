@@ -21,9 +21,6 @@ Designed for enthusiasts working with legacy camcorders and video equipment, Cam
 
 >My original build uses a **Pi 5 1gb, Raspberry Pi OS Lite 64-bit, PCIe TO MiniPCIe Adapter, a Startech PCIe-to-FireWire card (MPEX1394B3), and a 320 × 240 SPI touchscreen (Aliexpress / SHCHV 2.4inch display)**, and a little 5v buzzer on GPIO 16 (optional) for audible confirmation of recording start/stop. My capture directories are also shared via SAMBA on any connected Wifi, but that's a seperate set of optional configs which is out of the scope of this script.
 
-**Details of testing:**
-DV and HDV FireWire capture and tapedeck functions, analog captures, touchscreen and HDMI recording playback have been tested at length on my setup. I tested various Amazon el-cheapo analog video adapters, and various types of MiniDV and HDV cameras on the StarTech firewire adapter (MiniDV PAL, MiniDV NTSC and HDV units - all working great). You should see easy success with this script if you replicate my off-the-shelf environment as described above.
-
 **NOTE:** Follow [INSTALL.md](INSTALL.md) and check the [limitations](#limitations-and-compatibility). This script is provided with absolutely zero support or warranty. I do not guarantee it will work in any instance outside my own operating environment and the prescribed hardware list, but I have produced it with some redundancy and fallbacks to allow it to operate in any similar environment. 
 
 **AI use and slop disclosure:** This script was produced entirely using ChatGPT and I make absolutely zero guarantees around anything other than my attempts at quality control - I have polished the proverbial as much as it can be polished. As a package, it works, and it works great (for me). This isn't just some thing I've slopped out in 5 seconds - I have used, tested, refined and optimised the project at great length to squash as many bugs as possible.
@@ -56,8 +53,6 @@ DV and HDV FireWire capture and tapedeck functions, analog captures, touchscreen
 - Optional passive 3-pin buzzer (Signal pin connected to GPIO16; VCC and GND as preferred).
 - Optional USB storage and/or a V4L2/ALSA USB analogue video capture device. Original analogue capture testing used an MS210x-class dongle.
 - Optional HDMI display for recording playback (Note: This was not designed as a live monitor - only to playback recordings).
-
-**Note regarding touchscreen requirement:** No other type or size of screen has been scoped for this project. There is no fallback currently in place if you are not using one. This may be revisited in a future revision as it's probably the only missing interface feature.
 
 ### Original project LCD configuration
 
@@ -130,7 +125,11 @@ examples/pciex1-32bit-dma.dts     Optional experimental DMA overlay source
 - **USB analogue capture** requires a V4L2 device and typically an ALSA input. Pixel formats, PAL/NTSC support and audio pairing depend on the quality of the actual dongle.
 - **HDMI playback of recordings is not guaranteed on every single audio/display configuration**. Use the port closest to the USB-C power input. It's not intended for use as a live monitor view of an incoming feed.
 - **Samba, USB automount, sudo permission for Reboot/Shut down, and NetworkManager setup**: this script does not install or configure these functions automatically. If you want these features, you will need to configure them seperately.
-- **If the script terminates suddenly, make sure your power supply is strong enough for all your accessories.** If the Pi is suffering from low voltage or current drag, it will just stop running or crash sporadically. My battery setup could not power an analog USB dongle, external hard drive and the Pi at the same time. Recommend using internal storage only for analog capture. 
+- **If the script terminates suddenly, make sure your power supply is strong enough for all your accessories.** If the Pi is suffering from low voltage or current drag, it will just stop running or crash sporadically. My battery setup could not power an analog USB dongle, external hard drive and the Pi at the same time. Recommend using internal storage only for analog capture.
+
+**Details of script testing:**
+- DV and HDV FireWire capture using Sony camcorders (MiniDV/HDV and analog), tapedeck functions, analog captures, touchscreen and HDMI recording playback have been tested at length. 
+- I tested various Amazon el-cheapo analog video adapters, and various types of MiniDV and HDV cameras on the StarTech firewire adapter (MiniDV PAL, MiniDV NTSC and HDV units - all working great). You should see easy success with this script if you replicate my off-the-shelf environment as described above.
 
 ## Attribution/Credits
 
@@ -140,7 +139,6 @@ This project is not at all affiliated with Sony, Panasonic, JVC, Raspberry Pi Lt
 
 As AI is the primary code writer, I fully encourage spinoffs and updates at your leisure. I do not claim to own the code, but I did produce the project and would appreciate a throwaway credit if that floats your boat.
  
-
 ### SonyCam Original Font
 
 CamPi includes **SonyCam Original**, a recreation of the classic Sony Digital Handycam on-screen display typography.
