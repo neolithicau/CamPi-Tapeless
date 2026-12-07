@@ -16,6 +16,7 @@ The latest release introduces:
 - **General fixes and refinements:** Additional bug fixes, stability improvements and optimisations.
 
 See the [Releases](../../releases) page for the full changelog.
+
 ---
 Designed for enthusiasts working with legacy camcorders and video equipment, CamPi is a DIY alternative for tapeless camcorder recording, H/DV transfer and digital video archiving. At the time of writing, all of the off-the-shelf options for tapeless camcorders do not interface with FireWire, and while there are several projects on the way in that space, I wanted one a bit quicker than that. Firewire was the original goal, and then I just kept expanding with additional features as outlined below.
 
